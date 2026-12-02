@@ -6,7 +6,7 @@ type LoadState =
   | { status: 'error'; message: string };
 
 // 修改这个版本号可以直观验证“push 后线上页面是否更新”
-const RELEASE = 'v1.0.0';
+const RELEASE = 'v1.0.1';
 
 export default function App() {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
