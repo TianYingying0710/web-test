@@ -1,0 +1,121 @@
+name: deploy-vm
+
+# 实验四：自托管 Runner 部署到实验虚拟机
+# 只监听 main 的 push：自托管 Runner 不接 pull_request，避免公共仓库的 PR 在服务器上执行代码
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一时间只允许一个部署，避免两个 commit 抢着切软链
+concurrency:
+  group: deploy-vm
+  cancel-in-progress: false
+
+env:
+  # 虚拟机上的 Node 20 装在 /opt/node20，Runner 的默认 PATH 里没有它
+  PATH: /opt/node20/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  APP_ROOT: /srv/cicd-demo
+
+jobs:
+  deploy:
+    name: 构建并部署到虚拟机
+    runs-on: self-hosted
+    timeout-minutes: 15
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          node -v
+          npm -v
+          whoami
+
+      - name: 后端安装依赖并测试
+        working-directory: apps/backend
+        run: |
+          npm ci
+          npm test
+
+      - name: 前端安装依赖、测试并构建
+        working-directory: apps/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      # 构建、切换软链、重启、健康检查都放在同一步里，
+      # 这样失败时仍能用同一个 PREV 变量回滚
+      - name: 发布、重启并做健康检查（失败自动回滚）
+        run: |
+          set -euo pipefail
+
+          REL="$APP_ROOT/releases/$GITHUB_SHA"
+          PREV=""
+          if [ -L "$APP_ROOT/current" ]; then
+            PREV="$(readlink -f "$APP_ROOT/current")"
+          fi
+          echo "上一个版本：${PREV:-（无，首次部署）}"
+          echo "本次版本目录：$REL"
+
+          # 1) 准备新的发布目录（前端静态产物 + 后端源码）
+          rm -rf "$REL"
+          mkdir -p "$REL/backend" "$REL/frontend"
+          cp -a apps/backend/src apps/backend/package.json apps/backend/package-lock.json "$REL/backend/"
+          cp -a apps/frontend/dist/. "$REL/frontend/"
+
+          # 2) 只装运行时依赖（express），不装开发依赖
+          (cd "$REL/backend" && npm ci --omit=dev --no-audit --no-fund)
+
+          # 3) 原子切换 current 软链（nginx 的 root 指向它，切完立即生效，无需 reload）
+          ln -sfn "$REL" "$APP_ROOT/current.new"
+          mv -Tf "$APP_ROOT/current.new" "$APP_ROOT/current"
+
+          # 4) 重启后端服务
+          sudo -n /usr/bin/systemctl restart cicd-demo
+
+          # 5) 健康检查：最多等 20 秒
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ok" = "1" ]; then
+            echo "健康检查通过"
+            curl -fsS http://127.0.0.1:3000/api/hello || true
+            echo "### 部署成功：$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 6) 健康检查失败：回滚到上一个版本
+          echo "::error::健康检查失败，开始回滚"
+          # deploy 用户无权读系统日志，这里只是尽力打印，读不到就忽略
+          journalctl -u cicd-demo -n 30 --no-pager 2>/dev/null || true
+
+          if [ -n "$PREV" ]; then
+            ln -sfn "$PREV" "$APP_ROOT/current.new"
+            mv -Tf "$APP_ROOT/current.new" "$APP_ROOT/current"
+            sudo -n /usr/bin/systemctl restart cicd-demo
+            for i in $(seq 1 20); do
+              if curl -fsS --max-time 3 http://127.0.0.1:3000/health >/dev/null 2>&1; then
+                echo "::warning::已回滚到 $PREV，健康检查恢复"
+                echo "### 部署失败，已回滚到 $PREV" >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+              sleep 1
+            done
+            echo "::error::回滚后健康检查仍失败，需要人工介入"
+          else
+            echo "::error::首次部署失败且没有可回滚的版本"
+          fi
+          echo "### 部署失败" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
