@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  backend:
+    name: 后端 lint + test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 代码规范检查
+        run: npm run lint
+
+      - name: 接口测试
+        run: npm test
+
+  frontend:
+    name: 前端 test + build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/frontend/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 组件测试
+        run: npm test
+
+      - name: 构建产物
+        run: npm run build
+
+  deploy-frontend:
+    name: 发布前端到 GitHub Pages
+    needs: [backend, frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/frontend/package-lock.json
+
+      - name: 构建前端
+        working-directory: apps/frontend
+        run: |
+          npm ci
+          npm run build
+
+      # 实验一的静态页发布到 gh-pages；本实验的前端发布到 gh-pages-frontend，避免互相覆盖
+      # 需要查看本实验页面时，把仓库 Settings → Pages 的 Source 切到 gh-pages-frontend / root
+      - name: 发布到 gh-pages-frontend 分支
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./apps/frontend/dist
+          publish_branch: gh-pages-frontend
+          force_orphan: true

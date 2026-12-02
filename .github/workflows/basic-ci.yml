@@ -1,0 +1,23 @@
+name: ci-basic
+
+# 实验二：最小 Node.js CI，演示 push / pull_request 触发
+on: [push, pull_request]
+
+jobs:
+  build_test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/backend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
